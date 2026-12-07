@@ -8,6 +8,8 @@ contents next to your `project.godot`.
 | `art/placeholder/` | AI-generated `.aseprite` sources, created through aseprite-mcp | No (`.gdignore`) |
 | `art/final/` | Hand-made `.aseprite` sources, at the same relative paths as the placeholders they replace | No (`.gdignore`) |
 | `assets/sprites/`, `assets/tiles/` | Exported PNG + `.tres` files. Scenes and scripts reference only these | Yes |
+| `assets/audio/` | Sound effects and music; final audio replaces files by name | Yes |
+| `art/exports.json` | Written by the exporters so `batch_export` can repeat each export. Commit it | No |
 | `store/` | Storefront art: capsules, icons, screenshots | No (`.gdignore`) |
 
 Placeholders and final art export to the **same** files under `assets/`, so final art

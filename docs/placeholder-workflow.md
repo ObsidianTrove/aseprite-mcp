@@ -35,13 +35,17 @@ Before release, one command confirms that nothing AI-generated is left in the bu
 | `.png` | A `tEXt` chunk with keyword `aseprite_mcp_placeholder` | Image metadata viewers (e.g. `exiftool`); the audit |
 | `.tres` (SpriteFrames, TileSet) | `metadata/placeholder = true` on the resource | Godot Inspector under **Metadata**; game code (below) |
 | `.json` (sprite sheet data) | `"placeholder": true` in the `meta` object | Any text editor |
+| `.fnt` (bitmap font) | `face="aseprite_mcp_placeholder"` | Any text editor; the audit |
+| `.wav` (sound) | The marker in the file's INFO comment | Audio metadata viewers; the audit |
 
 Marking is automatic and cannot be turned off from a tool call:
 
 - Every tool that saves a sprite (`create_sprite`, `draw`, `add_frames`, `add_layer`,
-  `tag_animation`, `set_palette`, `palette_swap`, `import_image`) marks it.
+  `tag_animation`, `set_palette`, `palette_swap`, `import_image`, `modify_sprite`,
+  `create_terrain_tiles`, `create_font_sheet`) marks it, and `create_sound` marks the
+  audio it writes.
 - Every export (`export_spritesheet`, `export_godot_spriteframes`, `export_tileset`,
-  `batch_export`) marks its output when the source sprite is a placeholder. Exporting an
+  `export_stylebox`, `export_bitmap_font`, `batch_export`) marks its output when the source sprite is a placeholder. Exporting an
   unmarked sprite, such as final art you made yourself, produces clean output. That means
   the same tools export both kinds.
 
@@ -111,7 +115,11 @@ depend on:
 | File name and relative folder | Scenes and scripts reference the `res://` path |
 | Animation (tag) names | Code calls `play("walk")` |
 | Frame size | Collision shapes, offsets and pivots are tuned to it |
-| Tile size and atlas layout (tilesets) | Painted `TileMapLayer` cells refer to atlas coordinates |
+| Tile size and atlas layout (tilesets) | Painted `TileMapLayer` cells, collision and terrains refer to atlas coordinates |
+| Image size and border widths (UI panels) | Nine-slice margins are in pixels |
+| Glyph cell size and order (bitmap fonts) | The font maps characters to grid cells |
+| Slice and `box:` layer names (hitboxes) | Code looks them up by name |
+| Sound file names | Code and scenes reference them; replace a `.wav` with a `.wav` |
 
 Everything else is free to change: colors, palette, number of frames per animation, frame
 timing, and detail.
@@ -135,7 +143,8 @@ assets/sprites/enemies/slime.tres
    batch_export(src_dir=".../art/final", godot_project=".../my-game")
    ```
    or `export_godot_spriteframes` with the same `target_dir` and `name` as the placeholder.
-   The export is unmarked, so it replaces the placeholder files in place.
+   The export is unmarked, so it replaces the placeholder files in place. `batch_export`
+   reads `art/exports.json`, so tilesets, panels and fonts are rebuilt as such.
 3. Run the audit to confirm the placeholder is gone.
 
 You can repeat `batch_export` on `art/placeholder` at any time. It refreshes the remaining

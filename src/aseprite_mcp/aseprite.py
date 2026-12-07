@@ -84,6 +84,7 @@ class Aseprite:
         trim: bool = False,
         columns: int | None = None,
         frame: int | None = None,
+        ignore_layers: tuple[str, ...] = (),
     ) -> dict[str, Any] | None:
         """Export a sprite sheet PNG, plus Aseprite's JSON metadata when `data` is given.
 
@@ -92,6 +93,8 @@ class Aseprite:
         args: list[str] = []
         if layer:
             args += ["--layer", layer]
+        for ignored in ignore_layers:
+            args += ["--ignore-layer", ignored]
         if tag:
             args += ["--tag", tag]
         if frame is not None:
@@ -107,6 +110,14 @@ class Aseprite:
         if columns and sheet_type in ("rows", "columns", "horizontal"):
             args += ["--sheet-columns", str(columns)]
         if data:
-            args += ["--data", str(data), "--format", "json-array", "--list-tags", "--list-layers"]
+            args += [
+                "--data",
+                str(data),
+                "--format",
+                "json-array",
+                "--list-tags",
+                "--list-layers",
+                "--list-slices",
+            ]
         self.run(args)
         return json.loads(data.read_text(encoding="utf-8")) if data else None

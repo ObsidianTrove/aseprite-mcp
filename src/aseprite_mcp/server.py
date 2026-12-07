@@ -26,7 +26,7 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
-from aseprite_mcp import godot, placeholder
+from aseprite_mcp import audio, font, godot, placeholder, recipes, terrain
 from aseprite_mcp.aseprite import Aseprite
 from aseprite_mcp.config import Settings
 from aseprite_mcp.paths import resolve, resolve_output
@@ -46,8 +46,11 @@ mcp = MCPServer(
         "Frames are 1-based. Colors are '#rrggbb' or '#rrggbbaa'. All paths must be absolute "
         f"and inside: {', '.join(map(str, settings.roots))}. "
         "Typical flow: create_sprite -> draw (the 'rows' op suits pixel art) -> add_frames / "
-        "tag_animation -> preview to check the result -> export_godot_spriteframes or "
-        "export_tileset. placeholder_report lists what still needs final art."
+        "tag_animation -> preview to check the result -> export_godot_spriteframes, "
+        "export_tileset (create_terrain_tiles makes autotile sheets), export_stylebox "
+        "(UI panels), export_bitmap_font (create_font_sheet makes a ready alphabet) or "
+        "export_spritesheet (icons, backgrounds). create_sound makes placeholder audio. "
+        "placeholder_report lists what still needs final art."
     ),
 )
 
@@ -211,8 +214,129 @@ def draw(
       {"op":"line","x1":0,"y1":0,"x2":7,"y2":7,"color":"#000000"}
       {"op":"circle","cx":8,"cy":8,"r":4,"color":"#000000","fill":false}
       {"op":"clear"}  or  {"op":"clear","color":"#00000000"}
+      {"op":"fill","x":4,"y":4,"color":"#38b764"}        flood fill the connected area
+      {"op":"ellipse","x":0,"y":0,"w":10,"h":6,"color":"#000000","fill":true}
+      {"op":"polygon","points":[[0,7],[4,0],[8,7]],"color":"#000000","fill":true}
+      {"op":"outline","color":"#1a1c2c"}                 border around the drawn pixels
+      {"op":"flip","axis":"horizontal"}                  or "vertical"
+      {"op":"shift","dx":0,"dy":1,"wrap":false}          move pixels
+      {"op":"rotate","angle":90}                         90, 180 or 270, clockwise
+      {"op":"paste","x":0,"y":0,"src_frame":1,"rect":[0,0,16,16],"flip_x":true}
+          Copy pixels, skipping transparent ones, from this sprite or from "src" (another
+          file), optionally only "src_layer". Defaults to the whole of the same frame.
+
+    flip, shift and rotate act on the whole canvas, or on a region given as x, y, w, h.
     """
+    for op in ops:
+        if op.get("op") == "paste" and op.get("src"):
+            op["src"] = _in(op["src"])
     return aseprite.lua("draw", path=_edit(path), ops=ops, layer=layer, frame=frame, frames=frames)
+
+
+@tool()
+def modify_sprite(path: str, ops: list[dict[str, Any]]) -> dict:
+    """Change a sprite's structure. Ops are applied in order.
+
+    {"op":"delete_frames","frames":[3,4]}
+    {"op":"move_frame","frame":4,"to":2}       reorder; tag ranges keep their positions
+    {"op":"delete_layer","layer":"Shadow"}
+    {"op":"rename_layer","layer":"Layer 1","name":"Body"}
+    {"op":"set_layer","layer":"Guide","visible":false,"opacity":128}
+    {"op":"delete_tag","name":"walk"}
+    {"op":"set_slice","name":"hitbox","x":3,"y":4,"w":10,"h":12}
+        A named rectangle (hitbox, hurtbox, muzzle point), optionally with "pivot":[x,y]
+        and, for UI panels, "center":[x,y,w,h]; both are relative to the slice. Replaces
+        a slice of the same name. Slices are exported with SpriteFrames.
+        For a box that changes per frame, instead add_layer "box:hitbox" (kept hidden)
+        and draw a filled rect on it in each frame that has one.
+    {"op":"delete_slice","name":"hitbox"}
+    {"op":"resize_canvas","width":24,"height":24,"offset_x":4,"offset_y":8}
+        The offset is where the old top-left corner lands.
+    """
+    return aseprite.lua("modify_sprite", path=_edit(path), ops=ops)
+
+
+@tool()
+def create_terrain_tiles(
+    path: str,
+    tile_size: int,
+    fill: str,
+    edge: str,
+    layout: Literal["blob", "sides"] = "blob",
+    border: int = 2,
+) -> dict:
+    """Create a placeholder autotile sheet: `fill` tiles with an `edge` border wherever
+    they do not connect. 'blob' makes 47 tiles (8x6) for ground and walls; 'sides' makes
+    16 tiles (4x4) for paths and pipes.
+
+    Pass the returned `terrain` to export_tileset's `terrains` so Godot can autotile it.
+    Details may be painted over with draw, keeping the tile positions.
+    """
+    chosen = terrain.layout(layout)
+    target = _new(path)
+    ops = terrain.draw_ops(layout, tile_size, fill, edge, border)
+    aseprite.lua(
+        "create_sprite", path=target, width=chosen.columns * tile_size,
+        height=chosen.rows * tile_size,
+    )  # fmt: skip
+    aseprite.lua("draw", path=target, ops=ops)
+    return {
+        "path": target,
+        "tile_w": tile_size,
+        "tile_h": tile_size,
+        "tiles": len(chosen.tiles),
+        "terrain": {"name": Path(target).stem, "layout": layout, "origin": [0, 0]},
+    }
+
+
+@tool()
+def create_font_sheet(path: str, color: str = "#f4f4f4", shadow: str | None = None) -> dict:
+    """Create a placeholder font sheet with a built-in pixel font (all printable ASCII),
+    optionally with a drop shadow. Pass the returned `characters`, `glyph_w`, `glyph_h`
+    and `baseline` to export_bitmap_font."""
+    target = _new(path)
+    glyph_w, glyph_h, width, height = font.sheet_size(shadow is not None)
+    aseprite.lua("create_sprite", path=target, width=width, height=height)
+    aseprite.lua("draw", path=target, ops=font.sheet_ops(color, shadow))
+    return {
+        "path": target,
+        "characters": font.CHARACTERS,
+        "glyph_w": glyph_w,
+        "glyph_h": glyph_h,
+        "baseline": font.BASELINE,
+    }
+
+
+@tool()
+def create_sound(
+    out_wav: str,
+    preset: str | None = None,
+    tones: list[dict[str, Any]] | None = None,
+    loop: bool = False,
+    volume: float = 0.5,
+    seed: int = 0,
+) -> dict:
+    """Create a placeholder sound effect or music loop as a WAV file, normally under the
+    game's assets/audio/. Final audio replaces the file under the same name.
+
+    `preset` is coin, jump, hit, hurt, explosion, laser, powerup, select, step, win or
+    lose. Or give `tones`, played in order:
+      {"note":"C4","ms":200,"wave":"square","to":"C5","volume":0.8}
+    `note` is a name, a frequency in Hz or "rest"; wave is square, triangle, saw, sine or
+    noise; `to` slides the pitch. loop=True marks it to loop in Godot, for music.
+    """
+    path = Path(_out(out_wav))
+    if path.suffix.lower() != ".wav":
+        raise ValueError("out_wav must end in .wav")
+    placeholder.require_placeholder(path)
+    if (preset is None) == (tones is None):
+        raise ValueError("give either preset or tones")
+    if preset is not None and preset not in audio.PRESETS:
+        raise ValueError(f"unknown preset '{preset}' (use {', '.join(audio.PRESETS)})")
+    samples = audio.synthesize(tones or audio.PRESETS[preset], volume=volume, seed=seed)
+    comment = f"{placeholder.MARKER}: {placeholder.NOTICE}"
+    path.write_bytes(audio.wav_bytes(samples, comment=comment, loop=loop))
+    return {"wav": str(path), **audio.info(path.read_bytes()), "loop": loop, "placeholder": True}
 
 
 @tool()
@@ -312,6 +436,16 @@ def export_spritesheet(
         for file in (png, data):
             if file:
                 placeholder.mark(file)
+    project = recipes.project_of(src)
+    if project and png.is_relative_to(project) and not (tag or layer):
+        inside = data is not None and data.is_relative_to(project)
+        recipes.record(project, src, {
+            "type": "spritesheet",
+            "out_png": png.relative_to(project).as_posix(),
+            "out_json": data.relative_to(project).as_posix() if inside else None,
+            "sheet_type": sheet_type, "scale": scale, "padding": padding, "trim": trim,
+            "columns": columns,
+        })  # fmt: skip
     result: dict[str, Any] = {"png": str(png), "placeholder": is_placeholder}
     if sheet:
         result.update(
@@ -323,24 +457,49 @@ def export_spritesheet(
     return result
 
 
-def _export_spriteframes(src: Path, project: Path, target_dir: str, name: str, padding: int):
+def _project_file(project: Path, relative: str) -> Path:
+    """A path recorded relative to the project, refused if it points outside it."""
+    path = (project / relative).resolve()
+    if not path.is_relative_to(project.resolve()):
+        raise ValueError(f"'{relative}' must be inside the Godot project")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _target_folder(project: Path, target_dir: str, name: str) -> Path:
     folder = (project / target_dir).resolve()
     if not folder.is_relative_to(project.resolve()):
         raise ValueError(f"target_dir '{target_dir}' must be inside the Godot project")
     if Path(name).name != name:
         raise ValueError(f"name '{name}' must be a plain file name without folders")
+    return folder
+
+
+def _export_spriteframes(src: Path, project: Path, target_dir: str, name: str, padding: int = 1):
+    folder = _target_folder(project, target_dir, name)
     png, tres = folder / f"{name}.png", folder / f"{name}.tres"
     is_placeholder = placeholder.is_placeholder(src)
     placeholder.guard_export([png, tres], is_placeholder)
     folder.mkdir(parents=True, exist_ok=True)
+    layers: tuple[str, ...] = ()
+    boxes = None
+    if b"box:" in src.read_bytes():  # layer names are stored uncompressed
+        found = aseprite.lua("box_layers", path=str(src))
+        layers, boxes = tuple(found["layers"] or ()), found["boxes"] or None
     with tempfile.TemporaryDirectory(prefix="aseprite-mcp-") as tmp:
-        sheet = aseprite.export_sheet(src, png, Path(tmp) / "sheet.json", padding=padding)
+        sheet = aseprite.export_sheet(
+            src, png, Path(tmp) / "sheet.json", padding=padding, ignore_layers=layers
+        )
     if is_placeholder:
         placeholder.mark(png)
     text, animations = godot.spriteframes_tres(
-        sheet, godot.res_path(project, png), placeholder=is_placeholder
+        sheet, godot.res_path(project, png), placeholder=is_placeholder, boxes=boxes
     )
     tres.write_text(text, encoding="utf-8")
+    recipes.record(project, src, {
+        "type": "spriteframes", "target_dir": folder.relative_to(project.resolve()).as_posix(),
+        "name": name, "padding": padding,
+    })  # fmt: skip
     return {
         "png": godot.res_path(project, png),
         "spriteframes": godot.res_path(project, tres),
@@ -384,6 +543,8 @@ def export_tileset(
     extrude: int = 1,
     columns: int | None = None,
     godot_project: str | None = None,
+    collision: dict[str, Any] | None = None,
+    terrains: list[dict[str, Any]] | None = None,
 ) -> dict:
     """Export a tileset PNG with `extrude` pixels of edge padding around each tile, which
     prevents seams when tiles are scaled.
@@ -392,40 +553,258 @@ def export_tileset(
     sliced into a tile_w x tile_h grid. When `godot_project` is given, `out_png` must be
     inside it and a matching TileSet .tres is written next to the PNG. Exports of a
     placeholder sprite are marked as placeholders too.
+
+    These two need `godot_project`; tiles are named [column, row] in the exported atlas:
+      collision  {"solid": "all" or [[0,0],...], "one_way": [[1,0]],
+                  "shapes": [{"tile":[2,0], "points":[[0,16],[16,0],[16,16]]}]}
+                 on physics layer 0; points are pixels from the tile's top-left.
+      terrains   [{"name":"grass","layout":"blob","origin":[0,0]}] for autotiling; see
+                 create_terrain_tiles.
+
+    Re-exporting rewrites the .tres, so define collision and terrains here rather than by
+    editing the file in Godot.
     """
-    src = Path(_in(path))
-    png = Path(_out(out_png))
-    project = _godot_project(godot_project) if godot_project else None
+    return _export_tileset(
+        Path(_in(path)), Path(_out(out_png)),
+        _godot_project(godot_project) if godot_project else None,
+        collision=collision, terrains=terrains, tile_w=tile_w, tile_h=tile_h, layer=layer,
+        frame=frame, extrude=extrude, columns=columns,
+    )  # fmt: skip
+
+
+def _export_tileset(
+    src: Path,
+    png: Path,
+    project: Path | None,
+    *,
+    collision: dict[str, Any] | None = None,
+    terrains: list[dict[str, Any]] | None = None,
+    **grid: Any,
+) -> dict:
+    if (collision or terrains) and not project:
+        raise ValueError("collision and terrains need godot_project, which writes the TileSet")
     tres = png.with_suffix(".tres")
     is_placeholder = placeholder.is_placeholder(src)
     placeholder.guard_export([png, *([tres] if project else [])], is_placeholder)
-    info = aseprite.lua(
-        "export_tileset", path=str(src), out_png=str(png), tile_w=tile_w, tile_h=tile_h,
-        layer=layer, frame=frame, extrude=extrude, columns=columns,
-    )  # fmt: skip
-    if is_placeholder:
-        placeholder.mark(png)
-    info["placeholder"] = is_placeholder
-    if project:
-        tres.write_text(
-            godot.tileset_tres(
-                godot.res_path(project, png),
+    resource = godot.res_path(project, png) if project else ""
+    # Build in a temporary folder so a bad spec leaves the previous export intact.
+    with tempfile.TemporaryDirectory(prefix="aseprite-mcp-") as tmp:
+        staged = Path(tmp) / png.name
+        info = aseprite.lua("export_tileset", path=str(src), out_png=str(staged), **grid)
+        info.update(png=str(png), placeholder=is_placeholder)
+        text = None
+        if project:
+            text = godot.tileset_tres(
+                resource,
                 (info["tile_w"], info["tile_h"]),
                 info["extrude"],
                 [tuple(t) for t in info["tiles"]],
+                collision=collision,
+                terrains=terrains,
                 placeholder=is_placeholder,
-            ),
-            encoding="utf-8",
-        )
+            )
+        if is_placeholder:
+            placeholder.mark(staged)
+        png.write_bytes(staged.read_bytes())
+    if project and text:
+        tres.write_text(text, encoding="utf-8")
         info["tileset"] = godot.res_path(project, tres)
+        recipes.record(project, src, {
+            "type": "tileset", "out_png": resource.removeprefix("res://"),
+            "collision": collision, "terrains": terrains,
+            **{k: v for k, v in grid.items() if v is not None},
+        })  # fmt: skip
     return info
+
+
+@tool(idempotent=True)
+def export_stylebox(
+    path: str,
+    godot_project: str,
+    target_dir: str = "assets/ui",
+    name: str | None = None,
+    margins: list[int] | None = None,
+    tile: bool = False,
+) -> dict:
+    """Export a UI panel or button as a nine-slice: <name>.png plus <name>.tres
+    (StyleBoxTexture), for Panel, Button and other Control theme styles.
+
+    `margins` is [left, top, right, bottom] in pixels: the border that is never
+    stretched. Omit it to use the sprite's slice that has a "center" (see modify_sprite).
+    tile=True repeats the edges and centre instead of stretching them.
+    """
+    src = Path(_in(path))
+    return _export_stylebox(
+        src, _godot_project(godot_project), target_dir, name or src.stem, margins, tile
+    )
+
+
+def _export_stylebox(
+    src: Path,
+    project: Path,
+    target_dir: str,
+    name: str,
+    margins: list[int] | None = None,
+    tile: bool = False,
+) -> dict:
+    folder = _target_folder(project, target_dir, name)
+    png, tres = folder / f"{name}.png", folder / f"{name}.tres"
+    is_placeholder = placeholder.is_placeholder(src)
+    placeholder.guard_export([png, tres], is_placeholder)
+    resolved = margins
+    if resolved is None:
+        info = aseprite.lua("sprite_info", path=str(src))
+        panel = next((s for s in info["slices"] or [] if "center" in s), None)
+        if panel is None:
+            raise ValueError("give margins, or add a slice with a 'center' using modify_sprite")
+        x, y, w, h = panel["center"]
+        left, top = panel["bounds"][0] + x, panel["bounds"][1] + y
+        resolved = [left, top, info["width"] - left - w, info["height"] - top - h]
+    if len(resolved) != 4:
+        raise ValueError("margins must be [left, top, right, bottom]")
+    folder.mkdir(parents=True, exist_ok=True)
+    aseprite.export_sheet(src, png, sheet_type="horizontal", padding=0, frame=1)
+    if is_placeholder:
+        placeholder.mark(png)
+    tres.write_text(
+        godot.stylebox_tres(
+            godot.res_path(project, png), tuple(resolved), tile=tile, placeholder=is_placeholder
+        ),
+        encoding="utf-8",
+    )
+    recipes.record(project, src, {
+        "type": "stylebox", "target_dir": folder.relative_to(project.resolve()).as_posix(),
+        "name": name, "margins": margins, "tile": tile,
+    })  # fmt: skip
+    return {
+        "png": godot.res_path(project, png),
+        "stylebox": godot.res_path(project, tres),
+        "margins": resolved,
+        "placeholder": is_placeholder,
+    }
+
+
+@tool(idempotent=True)
+def export_bitmap_font(
+    path: str,
+    godot_project: str,
+    characters: str,
+    glyph_w: int,
+    glyph_h: int,
+    target_dir: str = "assets/fonts",
+    name: str | None = None,
+    monospace: bool = False,
+    spacing: int = 1,
+    baseline: int | None = None,
+) -> dict:
+    """Export a bitmap font as <name>.png plus <name>.fnt, which Godot imports as a font.
+
+    Draw the glyphs on a grid of glyph_w x glyph_h cells, left-aligned in each cell, in
+    reading order matching `characters` (e.g. "0123456789"). Unless monospace=True, each
+    glyph advances by its painted width plus `spacing`; an empty cell such as a space
+    advances half a cell. `baseline` is the pixels from a cell's top to the baseline
+    (default glyph_h).
+    """
+    src = Path(_in(path))
+    return _export_bitmap_font(
+        src, _godot_project(godot_project), target_dir, name or src.stem,
+        characters=characters, glyph_w=glyph_w, glyph_h=glyph_h, monospace=monospace,
+        spacing=spacing, baseline=baseline,
+    )  # fmt: skip
+
+
+def _export_bitmap_font(
+    src: Path,
+    project: Path,
+    target_dir: str,
+    name: str,
+    *,
+    characters: str,
+    glyph_w: int,
+    glyph_h: int,
+    monospace: bool = False,
+    spacing: int = 1,
+    baseline: int | None = None,
+) -> dict:
+    folder = _target_folder(project, target_dir, name)
+    png, fnt = folder / f"{name}.png", folder / f"{name}.fnt"
+    is_placeholder = placeholder.is_placeholder(src)
+    placeholder.guard_export([png, fnt], is_placeholder)
+    if not characters or len(set(characters)) != len(characters):
+        raise ValueError("characters must be a non-empty string without repeats")
+    grid = aseprite.lua(
+        "glyph_widths", path=str(src), glyph_w=glyph_w, glyph_h=glyph_h, count=len(characters)
+    )
+    glyphs = []
+    for i, (char, width) in enumerate(zip(characters, grid["widths"], strict=True)):
+        painted = width + spacing if width else max(1, glyph_w // 2)
+        advance = glyph_w if monospace else painted
+        x, y = (i % grid["columns"]) * glyph_w, (i // grid["columns"]) * glyph_h
+        glyphs.append((char, x, y, advance))
+    folder.mkdir(parents=True, exist_ok=True)
+    aseprite.export_sheet(src, png, sheet_type="horizontal", padding=0, frame=1)
+    if is_placeholder:
+        placeholder.mark(png)
+    fnt.write_text(
+        godot.bmfont(
+            png.name,
+            (grid["width"], grid["height"]),
+            (glyph_w, glyph_h),
+            glyphs,
+            base=glyph_h if baseline is None else baseline,
+            face=placeholder.MARKER if is_placeholder else name,
+        ),
+        encoding="utf-8",
+    )
+    recipes.record(project, src, {
+        "type": "font", "target_dir": folder.relative_to(project.resolve()).as_posix(),
+        "name": name, "characters": characters, "glyph_w": glyph_w, "glyph_h": glyph_h,
+        "monospace": monospace, "spacing": spacing, "baseline": baseline,
+    })  # fmt: skip
+    return {
+        "png": godot.res_path(project, png),
+        "font": godot.res_path(project, fnt),
+        "glyphs": len(glyphs),
+        "placeholder": is_placeholder,
+    }
+
+
+def _apply_recipe(src: Path, project: Path, recipe: dict[str, Any]) -> tuple[str, bool]:
+    """Repeat a recorded export; returns the main output and whether it is a placeholder."""
+    args = dict(recipe)
+    kind = args.pop("type")
+    if kind == "spriteframes":
+        result = _export_spriteframes(src, project, **args)
+        return result["spriteframes"], result["placeholder"]
+    if kind == "tileset":
+        png = _project_file(project, args.pop("out_png"))
+        result = _export_tileset(src, png, project, **args)
+        return result["tileset"], result["placeholder"]
+    if kind == "stylebox":
+        result = _export_stylebox(src, project, **args)
+        return result["stylebox"], result["placeholder"]
+    if kind == "font":
+        result = _export_bitmap_font(src, project, **args)
+        return result["font"], result["placeholder"]
+    if kind == "spritesheet":
+        png = _project_file(project, args.pop("out_png"))
+        data = args.pop("out_json", None)
+        result = export_spritesheet(
+            str(src), str(png), str(_project_file(project, data)) if data else None, **args
+        )
+        return godot.res_path(project, png), result["placeholder"]
+    raise ValueError(f"unknown export type '{kind}' in {recipes.MANIFEST}")
 
 
 @tool(idempotent=True)
 def batch_export(src_dir: str, godot_project: str, target_dir: str = "assets/sprites") -> dict:
     """Re-export every .aseprite/.ase file under `src_dir` (recursively) into the Godot
-    project as SpriteFrames, mirroring the folder structure. Failures are reported per
-    file without stopping the batch.
+    project. Failures are reported per file without stopping the batch.
+
+    A source under art/placeholder/ or art/final/ is exported the way it was last
+    exported (animation, tileset, UI panel, font or sprite sheet), as recorded in
+    art/exports.json. Other sources become SpriteFrames under `target_dir`, mirroring the
+    folder structure.
 
     Run it on art/final/ to drop final art in over the placeholders. A placeholder whose
     export already holds final art is listed under `kept_final` instead of overwriting it."""
@@ -436,17 +815,22 @@ def batch_export(src_dir: str, godot_project: str, target_dir: str = "assets/spr
     kept_final: list[str] = []
     failed: dict[str, str] = {}
     for file in sorted([*root.rglob("*.aseprite"), *root.rglob("*.ase")]):
-        subdir = Path(target_dir) / file.parent.relative_to(root)
         try:
-            result = _export_spriteframes(file, project, str(subdir), file.stem, padding=1)
+            recipe = recipes.lookup(project, file) or {
+                "type": "spriteframes",
+                "target_dir": str(Path(target_dir) / file.parent.relative_to(root)),
+                "name": file.stem,
+                "padding": 1,
+            }
+            output, is_placeholder = _apply_recipe(file, project, recipe)
         except placeholder.FinalArtError:
             kept_final.append(str(file))
         except Exception as e:
             failed[str(file)] = f"{type(e).__name__}: {e}"
         else:
-            exported.append(result["spriteframes"])
-            if result["placeholder"]:
-                placeholders.append(result["spriteframes"])
+            exported.append(output)
+            if is_placeholder:
+                placeholders.append(output)
     return {
         "exported": exported,
         "placeholders": placeholders,

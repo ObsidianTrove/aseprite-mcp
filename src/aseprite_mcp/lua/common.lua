@@ -98,7 +98,7 @@ function M.find_layer(sprite, name)
         if l.isGroup then
           local r = search(l.layers, prefix .. l.name .. "/")
           if r then return r end
-        elseif l.isImage then
+        elseif l.isImage and l.name:sub(1, 4) ~= "box:" then
           return l
         end
       else
@@ -129,6 +129,13 @@ function M.info(s)
       direction = M.dir_name(t.aniDir),
     }
   end
+  local slices = {}
+  local function box(r) return { r.x, r.y, r.width, r.height } end
+  for i, sl in ipairs(s.slices) do
+    slices[i] = { name = sl.name, bounds = box(sl.bounds) }
+    if sl.center then slices[i].center = box(sl.center) end
+    if sl.pivot then slices[i].pivot = { sl.pivot.x, sl.pivot.y } end
+  end
   local pal = s.palettes[1]
   local colors = {}
   for i = 0, math.min(#pal, 256) - 1 do
@@ -143,6 +150,7 @@ function M.info(s)
     frames = frames,
     layers = layers, -- bottom to top
     tags = tags,
+    slices = slices,
     palette = colors,
   }
 end

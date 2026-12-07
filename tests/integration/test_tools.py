@@ -66,7 +66,8 @@ async def test_lists_all_tools_with_safety_annotations(client: Client) -> None:
         "create_sprite", "sprite_info", "add_layer", "add_frames", "tag_animation", "draw",
         "set_palette", "palette_swap", "import_image", "preview", "export_spritesheet",
         "export_godot_spriteframes", "export_tileset", "batch_export", "placeholder_report",
-        "run_lua",
+        "run_lua", "modify_sprite", "create_terrain_tiles", "export_stylebox", "export_bitmap_font",
+        "create_font_sheet", "create_sound",
     }  # fmt: skip
     read_only = {name for name, t in tools.items() if t.annotations.read_only_hint}
     assert read_only == {"sprite_info", "preview", "placeholder_report"}
