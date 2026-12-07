@@ -126,7 +126,7 @@ Add the contents of [examples/clients/codex.toml](examples/clients/codex.toml) t
 
 In the Agent panel, open **… > MCP Servers > Manage MCP Servers > View raw config** and merge
 in [examples/clients/mcp.json](examples/clients/mcp.json). The file lives at
-`~/.gemini/antigravity/mcp_config.json`.
+`~/.gemini/config/mcp_config.json` (older versions use `~/.gemini/antigravity/mcp_config.json`).
 
 ### LM Studio
 
