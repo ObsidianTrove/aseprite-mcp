@@ -8,8 +8,8 @@ An [MCP](https://modelcontextprotocol.io) server that lets AI agents create **pl
 pixel-art game assets in [Aseprite](https://www.aseprite.org) and export them straight into
 [Godot 4](https://godotengine.org) projects.
 
-Sprites, animations, palettes, palette-swapped variants and tilesets, driven from any
-MCP-capable client: Claude Code, OpenAI Codex, Google Antigravity, LM Studio with local
+Sprites, animations, autotiling tilesets, UI panels, fonts, sounds and palette variants,
+driven from any MCP-capable client: Claude Code, OpenAI Codex, Google Antigravity, LM Studio with local
 models, and others.
 
 > [!IMPORTANT]
@@ -27,17 +27,22 @@ models, and others.
 - **Placeholder tracking**: every sprite and export is marked as AI-generated, final art is
   never modified, and an audit command lists what still needs replacing before release
 - **Pixel-level drawing** with an ASCII grid op that language models handle reliably, plus
-  rectangles, lines, circles and individual pixels
+  shapes, flood fill, outline, flip, rotate, shift and copy between sprites
 - **Animation**: duplicate frames, set per-frame timing, tag named animations with
   forward / reverse / ping-pong playback and one-shot or looping behaviour
+- **Editing**: delete and reorder frames, manage layers and tags, resize the canvas, and
+  define hitboxes and pivots as Aseprite slices
 - **Palettes**: apply hex palettes or palette files (e.g. from Lospec), convert to indexed
   color, and generate recolored variants
+- **Placeholder text and audio**: a built-in pixel font covering printable ASCII, and
+  synthesised sound effects and music loops, with no assets to source first
 - **Image import**: bring in concept art or generated images, downscale with nearest-neighbor
   sampling and quantize to a palette
 - **Visual feedback**: a `preview` tool returns rendered PNGs so multimodal models can check
   their own work
-- **Godot 4 export**: `SpriteFrames` resources with timing preserved, and extruded tilesets
-  with a matching `TileSet` resource, ready to drop into a scene
+- **Godot 4 export**: `SpriteFrames` with timing and hitboxes preserved, extruded `TileSet`
+  resources with collision shapes and autotile terrains, nine-slice `StyleBoxTexture`
+  panels and bitmap fonts, ready to drop into a scene
 - **Safe by default**: file access is limited to configured folders, and arbitrary Lua
   execution is disabled unless explicitly enabled
 
@@ -150,15 +155,21 @@ Codex example auto-approves the read-only tools; in Claude Code you can allow
 | `add_layer` | Add a layer or layer group, optionally inside a group. |
 | `add_frames` | Append empty or copied frames and set frame durations. Existing tags are preserved. |
 | `tag_animation` | Name a frame range as an animation with a playback direction and repeat count. |
-| `draw` | Apply drawing ops (`rows`, `pixels`, `rect`, `line`, `circle`, `clear`) to one or more frames. |
+| `draw` | Apply drawing ops (`rows`, `pixels`, `rect`, `line`, `circle`, `ellipse`, `polygon`, `fill`, `outline`, `flip`, `rotate`, `shift`, `paste`, `clear`) to one or more frames. |
+| `modify_sprite` | Delete or move frames; delete, rename or hide layers; delete tags; set slices (hitboxes); resize the canvas. |
+| `create_terrain_tiles` | Create a placeholder autotile sheet (47-tile blob or 16-tile sides layout). |
 | `set_palette` | Set the palette from hex colors or a palette file; optionally convert to indexed color. |
 | `palette_swap` | Recolor exact colors across all layers and frames, in place or into a new file. |
 | `import_image` | Import a PNG/JPG/GIF, resize with nearest-neighbor sampling and reduce colors. |
 | `preview` | Render the sprite (all frames, or one) as a PNG image. |
 | `export_spritesheet` | Export a sprite sheet PNG with optional Aseprite JSON metadata. |
 | `export_godot_spriteframes` | Export PNG + `SpriteFrames` `.tres` into a Godot project. |
-| `export_tileset` | Export an extruded tileset PNG, optionally with a Godot `TileSet` `.tres`. |
-| `batch_export` | Re-export every `.aseprite` file in a folder tree into a Godot project. |
+| `create_font_sheet` | Create a placeholder font sheet with all printable ASCII characters. |
+| `create_sound` | Synthesise a placeholder sound effect or music loop as WAV, from a preset or a list of tones. |
+| `export_tileset` | Export an extruded tileset PNG, optionally with a Godot `TileSet` `.tres` including collision and terrains. |
+| `export_stylebox` | Export a nine-slice UI panel as PNG + `StyleBoxTexture` `.tres`. |
+| `export_bitmap_font` | Export a glyph grid as a bitmap font (PNG + `.fnt`). |
+| `batch_export` | Re-export every `.aseprite` file in a folder tree, each the way it was last exported. |
 | `placeholder_report` | List every placeholder asset under a folder, with the sizes and animation names its replacement must match. |
 | `run_lua` | Run arbitrary Aseprite Lua. Disabled by default. |
 
@@ -226,6 +237,14 @@ replacement contract (names, animation tags, frame and tile sizes), swapping in 
 CI setup and a storefront checklist. [examples/game-layout](examples/game-layout) is a
 folder skeleton to copy into a new Godot project.
 
+## Re-exporting
+
+When a source lives under `art/placeholder/` or `art/final/` in the Godot project, each
+export is recorded in `art/exports.json`. `batch_export` replays those records, so a
+tileset is rebuilt as a tileset with the same collision and terrains, and final art saved
+at the mirrored path lands exactly where its placeholder did. Commit the file with the
+game. Sources without a record are exported as `SpriteFrames`.
+
 ## Using the assets in Godot
 
 1. Export with `export_godot_spriteframes` (or `batch_export` for a whole folder).
@@ -233,7 +252,20 @@ folder skeleton to copy into a new Godot project.
    an animation by its Aseprite tag name.
 3. For tilesets, use `export_tileset` with `godot_project` and assign the generated `.tres` to
    a `TileMapLayer`. The atlas margins and separation already account for the extrusion.
-4. Placeholder resources carry `metadata/placeholder = true`; check it in code with
+   Collision is on physics layer 0 and terrains are in terrain set 0, so
+   `set_cells_terrain_connect` autotiles. Re-exporting rewrites the `.tres`: define
+   collision and terrains in the tool call, not by editing the file.
+4. For UI, use an `export_stylebox` resource as a theme style (for example the `panel`
+   style of a `PanelContainer`). Load a `.fnt` like any font, at its glyph height.
+5. Slices arrive as `sprite_frames.get_meta("slices")`, a dictionary of `Rect2` measured
+   from the frame's top-left corner (subtract half the frame size under a centred
+   `AnimatedSprite2D`). Pivots are in `pivots`.
+6. For boxes that change per frame, paint them on a layer named `box:<name>` (or key an
+   Aseprite slice on several frames). These layers never appear in the exported image.
+   They arrive as `get_meta("boxes")[name][animation][frame]`, an empty `Rect2` where
+   there is no box.
+7. Sounds are plain `.wav` files; loops made with `loop=True` are detected on import.
+8. Placeholder resources carry `metadata/placeholder = true`; check it in code with
    `resource.get_meta("placeholder", false)`, for example to flag placeholders in debug
    builds.
 
@@ -287,17 +319,25 @@ protocol against a real Aseprite installation, checking pixel values, image dime
 generated Godot resources and error messages. They are skipped automatically when Aseprite
 is not found, which is the case in CI.
 
+A further set loads the exports in a real Godot engine and checks collision, autotiling,
+animation timing, UI margins, fonts and slices. Set `GODOT_PATH` to a Godot 4 executable
+(on Windows, the `_console.exe` build) to run them.
+
 ### Project layout
 
 ```
 src/aseprite_mcp/
   server.py       MCP tool definitions
   aseprite.py     Aseprite CLI and Lua bridge
-  godot.py        Godot .tres generation
+  godot.py        Godot .tres and .fnt generation
+  terrain.py      autotile layouts
+  font.py         built-in placeholder pixel font
+  audio.py        placeholder sound synthesis
+  recipes.py      recorded exports for batch_export
   placeholder.py  placeholder markers, final-art guards and the audit
   paths.py        path validation
   config.py       environment configuration
-  lua/            one script per tool, plus shared helpers in common.lua
+  lua/            Aseprite scripts, plus shared helpers in common.lua
 tests/
   unit/           pure-Python tests
   integration/    end-to-end tests over MCP stdio

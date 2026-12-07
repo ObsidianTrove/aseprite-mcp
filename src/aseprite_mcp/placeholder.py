@@ -8,6 +8,8 @@ with it and there is no separate manifest to keep in sync:
     .tres / .tscn      `metadata/placeholder = true` on the resource, readable in game code
                        with `resource.get_meta("placeholder", false)`
     .json              `"placeholder": true` in the sprite sheet's `meta` object
+    .fnt               the marker as the bitmap font's face name
+    .wav               the marker in the file's INFO comment
 
 Two rules protect final art:
   * Final (unmarked) art is never modified or overwritten by the server.
@@ -27,6 +29,8 @@ import zlib
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+from aseprite_mcp import audio
 
 MARKER = "aseprite_mcp_placeholder"
 NOTICE = "AI-generated placeholder asset (aseprite-mcp). Replace with final art before release."
@@ -82,6 +86,11 @@ def is_placeholder(path: Path) -> bool:
         if suffix == ".json":
             meta = json.loads(path.read_text(encoding="utf-8")).get("meta", {})
             return isinstance(meta, dict) and meta.get("placeholder") is True
+        if suffix == ".wav":
+            return b"ICMT" in (data := path.read_bytes()) and MARKER.encode() in data
+        if suffix == ".fnt":
+            text = path.read_text(encoding="utf-8", errors="replace")
+            return f'face="{MARKER}"' in text
     except (ValueError, OSError, AttributeError):
         return False
     return False
@@ -170,6 +179,13 @@ def _details(path: Path) -> tuple[str, dict]:
         return "image", {"width": width, "height": height}
     if suffix == ".json":
         return "sprite sheet data", {}
+    if suffix == ".wav":
+        return "sound", audio.info(path.read_bytes())
+    if suffix == ".fnt":
+        text = path.read_text(encoding="utf-8", errors="replace")
+        height = re.search(r"lineHeight=(\d+)", text)
+        glyphs = len(re.findall(r"^char id=", text, re.MULTILINE))
+        return "bitmap font", {"line_height": int(height[1]) if height else 0, "glyphs": glyphs}
     text = path.read_text(encoding="utf-8", errors="replace")
     if 'type="SpriteFrames"' in text:
         region = re.search(r"region = Rect2\([\d.]+, [\d.]+, ([\d.]+), ([\d.]+)\)", text)
@@ -179,7 +195,14 @@ def _details(path: Path) -> tuple[str, dict]:
         return "Godot SpriteFrames", details
     if 'type="TileSet"' in text:
         tile = re.search(r"^tile_size = Vector2i\((\d+), (\d+)\)", text, re.MULTILINE)
-        return "Godot TileSet", {"tile_size": f"{tile[1]}x{tile[2]}"} if tile else {}
+        details = {"tile_size": f"{tile[1]}x{tile[2]}"} if tile else {}
+        names = re.findall(r'^terrain_set_0/terrain_\d+/name = "(.*)"$', text, re.M)
+        if names:
+            details["terrains"] = names
+        return "Godot TileSet", details
+    if 'type="StyleBoxTexture"' in text:
+        margins = re.findall(r"^texture_margin_\w+ = ([\d.]+)$", text, re.M)
+        return "Godot StyleBoxTexture", {"margins": ",".join(margins)}
     return "Godot resource", {}
 
 
@@ -195,7 +218,7 @@ def scan(root: Path) -> list[Finding]:
 
 
 def _walk(root: Path) -> Iterator[Path]:
-    suffixes = SPRITE_SUFFIXES | GODOT_SUFFIXES | {".png", ".json"}
+    suffixes = SPRITE_SUFFIXES | GODOT_SUFFIXES | {".png", ".json", ".fnt", ".wav"}
     for entry in sorted(root.iterdir()):
         if entry.is_dir():
             if entry.name not in SKIP_DIRS:
