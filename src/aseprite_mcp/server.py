@@ -26,7 +26,8 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
-from aseprite_mcp import audio, font, godot, placeholder, recipes, terrain
+from aseprite_mcp import arguments as args
+from aseprite_mcp import audio, font, godot, placeholder, recipes, render, terrain
 from aseprite_mcp.aseprite import Aseprite
 from aseprite_mcp.config import Settings
 from aseprite_mcp.paths import resolve, resolve_output
@@ -34,7 +35,23 @@ from aseprite_mcp.paths import resolve, resolve_output
 settings = Settings.from_env()
 aseprite = Aseprite(settings.aseprite, settings.timeout)
 
-mcp = MCPServer(
+
+class StrictServer(MCPServer):
+    """An MCPServer that refuses unknown arguments; the SDK would drop them silently."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        found = next((t for t in await self.list_tools() if t.name == name), None)
+        if found is not None:
+            try:
+                accepted = tuple(found.input_schema.get("properties", {}))
+                args.check_names(arguments, accepted, name, "argument")
+                args.check_call(name, arguments)
+            except ValueError as e:
+                raise ToolError(f"Error executing tool {name}: {e}") from e
+        return await super().call_tool(name, arguments, context)
+
+
+mcp = StrictServer(
     "aseprite",
     instructions=(
         "Tools for building placeholder pixel-art game assets with Aseprite and exporting them "
@@ -45,8 +62,13 @@ mcp = MCPServer(
         "stable names so final art can later replace each file in place. "
         "Frames are 1-based. Colors are '#rrggbb' or '#rrggbbaa'. All paths must be absolute "
         f"and inside: {', '.join(map(str, settings.roots))}. "
+        "Before making art, read art_guide for that kind of asset. Build in stages and "
+        "preview each one; for animation, check the motion before adding detail. "
         "Typical flow: create_sprite -> draw (the 'rows' op suits pixel art) -> add_frames / "
-        "tag_animation -> preview to check the result -> export_godot_spriteframes, "
+        "tag_animation -> preview to check the result (silhouette, grid, onion, tag and tiled "
+        "help find faults; measure_frames checks positions across frames; read_pixels gives "
+        "exact pixels to correct; export_gif lets the user watch it) -> "
+        "export_godot_spriteframes, "
         "export_tileset (create_terrain_tiles makes autotile sheets), export_stylebox "
         "(UI panels), export_bitmap_font (create_font_sheet makes a ready alphabet) or "
         "export_spritesheet (icons, backgrounds). create_sound makes placeholder audio. "
@@ -56,6 +78,8 @@ mcp = MCPServer(
 
 Direction = Literal["forward", "reverse", "pingpong", "pingpong_reverse"]
 Dithering = Literal["none", "ordered", "old"]
+GuideTopic = Literal["pixel_art", "color", "animation", "tiles_ui", "game_pieces"]
+GUIDES = Path(__file__).resolve().parent / "guides"
 F = TypeVar("F", bound=Callable[..., Any])
 
 
@@ -227,6 +251,7 @@ def draw(
 
     flip, shift and rotate act on the whole canvas, or on a region given as x, y, w, h.
     """
+    args.check_ops(ops, args.DRAW_OPS)
     for op in ops:
         if op.get("op") == "paste" and op.get("src"):
             op["src"] = _in(op["src"])
@@ -253,6 +278,7 @@ def modify_sprite(path: str, ops: list[dict[str, Any]]) -> dict:
     {"op":"resize_canvas","width":24,"height":24,"offset_x":4,"offset_y":8}
         The offset is where the old top-left corner lands.
     """
+    args.check_ops(ops, args.MODIFY_OPS)
     return aseprite.lua("modify_sprite", path=_edit(path), ops=ops)
 
 
@@ -325,6 +351,7 @@ def create_sound(
     `note` is a name, a frequency in Hz or "rest"; wave is square, triangle, saw, sine or
     noise; `to` slides the pitch. loop=True marks it to loop in Godot, for music.
     """
+    args.check_items(tones, args.TONE, "tones")
     path = Path(_out(out_wav))
     if path.suffix.lower() != ".wav":
         raise ValueError("out_wav must end in .wav")
@@ -391,17 +418,154 @@ def import_image(
     )  # fmt: skip
 
 
-@tool(read_only=True)
-def preview(path: str, frame: int | None = None, scale: int = 8) -> Image:
-    """Render the sprite as a PNG image. frame=None shows all frames side by side.
-    Use it after drawing to check the result."""
-    src = Path(_in(path))
+def _read_frames(path: str, layer: str | None) -> tuple[dict, list[bytes]]:
+    """Sprite info plus every frame as RGBA bytes."""
     with tempfile.TemporaryDirectory(prefix="aseprite-mcp-") as tmp:
-        png = Path(tmp) / "preview.png"
-        aseprite.export_sheet(
-            src, png, sheet_type="horizontal", scale=scale, padding=0, frame=frame
+        raw = Path(tmp) / "frames.rgba"
+        info = aseprite.lua("read_frames", path=_in(path), out_raw=str(raw), layer=layer)
+        data = raw.read_bytes()
+    size = info["width"] * info["height"] * 4
+    return info, [data[i * size : (i + 1) * size] for i in range(len(info["frames"]))]
+
+
+def _check_frame(frame: int, count: int) -> None:
+    if not 1 <= frame <= count:
+        raise ValueError(f"frame {frame} does not exist (the sprite has frames 1-{count})")
+
+
+def _playback(info: dict, tag: str | None) -> tuple[list[int], bool]:
+    """Frame numbers in playback order, and whether they loop. Without a tag, all frames."""
+    if tag is None:
+        return list(range(1, len(info["frames"]) + 1)), False
+    found = next((t for t in info["tags"] or [] if t["name"] == tag), None)
+    if found is None:
+        names = ", ".join(t["name"] for t in info["tags"] or []) or "none"
+        raise ValueError(f"tag '{tag}' not found (tags: {names})")
+    order = godot.frame_order(found["from"], found["to"], found["direction"])
+    return order, found.get("repeats", 0) == 0
+
+
+@tool(read_only=True)
+def preview(
+    path: str,
+    frame: int | None = None,
+    scale: int | None = None,
+    tag: str | None = None,
+    onion: bool = False,
+    grid: bool = False,
+    tiled: bool = False,
+    rect: list[int] | None = None,
+    background: str | None = None,
+    layer: str | None = None,
+    columns: int | None = None,
+    silhouette: bool = False,
+) -> Image:
+    """Render the sprite as a PNG image, to check your work after drawing.
+
+    Shows every frame, labelled with its number and duration; `frame` shows just one, and
+    `tag` shows an animation's frames in playback order. `scale` defaults to as large as
+    is useful: up to 8, or 16 with grid or rect.
+
+      onion=True   ghosts the previous frame in red and the next in blue, to judge motion;
+                   ghosts show only where the frame is transparent, so measure exact
+                   positions with measure_frames
+      silhouette   True paints every pixel one flat color, to check the shape reads
+      grid=True    pixel grid with x and y coordinates
+      tiled=True   repeats each frame 3x3, to find seams in tiles and backgrounds
+      rect         [x, y, w, h] to look closely at one region
+      background   '#rrggbb' to test against a game color (default: grey checkerboard)
+      layer        show one layer alone, even if hidden
+      columns      frames per row
+    """
+    color = render.parse_color(background) if background else None
+    info, frames = _read_frames(path, layer)
+    sequence, loops = _playback(info, tag)
+
+    def neighbour(position: int, step: int) -> bytes | None:
+        other = position + step
+        if not loops and not 0 <= other < len(sequence):
+            return None
+        number = sequence[other % len(sequence)]
+        return None if number == sequence[position] else frames[number - 1]
+
+    shown = list(range(len(sequence)))
+    if frame is not None:
+        _check_frame(frame, len(frames))
+        if frame not in sequence:
+            raise ValueError(f"frame {frame} is not part of tag '{tag}'")
+        shown = [sequence.index(frame)]
+    cells = []
+    for position in shown:
+        number = sequence[position]
+        label = f"{number}  {info['frames'][number - 1]['duration_ms']}ms"
+        cells.append(
+            render.Cell(
+                frame=frames[number - 1],
+                label=label if len(shown) > 1 else "",
+                previous=neighbour(position, -1) if onion else None,
+                following=neighbour(position, 1) if onion else None,
+            )
         )
-        return Image(data=png.read_bytes(), format="png")
+    png = render.render(
+        cells, info["width"], info["height"],
+        scale=scale, rect=render.check_rect(rect, info["width"], info["height"]),
+        background=color, grid=grid, tiled=tiled, columns=columns, silhouette=silhouette,
+    )  # fmt: skip
+    return Image(data=png, format="png")
+
+
+@tool(read_only=True)
+def read_pixels(
+    path: str, frame: int = 1, layer: str | None = None, rect: list[int] | None = None
+) -> dict:
+    """Read exact pixels as text, in the format of draw's `rows` op: {x, y, rows, key},
+    with '.' for transparent.
+
+    By default the visible layers are flattened. To edit, pass the `layer` you will draw
+    on, change the returned strings and send them back as a `rows` op; '.' there leaves a
+    pixel unchanged, so put {"op":"clear"} first when removing pixels (only when you read
+    the whole canvas). `rect` is [x, y, w, h], at most 128x128.
+    """
+    info, frames = _read_frames(path, layer)
+    _check_frame(frame, len(frames))
+    region = render.check_rect(rect, info["width"], info["height"])
+    return render.to_rows(frames[frame - 1], info["width"], region, info["palette"] or [])
+
+
+@tool(read_only=True)
+def measure_frames(
+    path: str, tag: str | None = None, layer: str | None = None, row: int | None = None
+) -> dict:
+    """Measure every frame, to check that positions and sizes agree between frames.
+
+    For each frame, in `tag` playback order, returns `bbox` [x, y, w, h] of the painted
+    pixels and `on_row`, the [first_x, last_x] of each painted stretch on one row. `row`
+    defaults to the lowest painted row, so `on_row` shows where the planted feet are: in a
+    walk they should move in equal steps. Pass `layer` to follow one limb or part alone.
+    """
+    info, frames = _read_frames(path, layer)
+    sequence, _ = _playback(info, tag)
+    chosen, measured = render.measure(
+        [frames[n - 1] for n in sequence], info["width"], info["height"], row
+    )
+    return {
+        "row": chosen,
+        "frames": [{"frame": n, **found} for n, found in zip(sequence, measured, strict=True)],
+    }
+
+
+@tool(read_only=True)
+def art_guide(topic: GuideTopic) -> str:
+    """Short practical advice on making good pixel art. Read the relevant topic before
+    creating or reviewing an asset:
+
+      pixel_art   silhouette, shading, outlines and clean lines
+      color       palettes, ramps and contrast
+      animation   timing and poses for characters, effects and UI
+      tiles_ui    seamless tiles, backgrounds and UI panels
+      game_pieces item and icon sets, cards, boards and pieces
+    """
+    return (GUIDES / f"{topic}.md").read_text(encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- export
@@ -455,6 +619,29 @@ def export_spritesheet(
             tags=[t["name"] for t in sheet["meta"].get("frameTags", [])],
         )
     return result
+
+
+@tool(idempotent=True)
+def export_gif(path: str, out_gif: str, tag: str | None = None, scale: int = 6) -> dict:
+    """Export an animated GIF, so a person can watch the motion; you will not see it move.
+
+    Plays `tag` (default: all frames) with the sprite's frame durations, enlarged by
+    `scale`. Godot does not import GIFs: use export_godot_spriteframes for the game.
+    The GIF of a placeholder sprite is marked as a placeholder too.
+    """
+    src = Path(_in(path))
+    gif = Path(_out(out_gif))
+    if gif.suffix.lower() != ".gif":
+        raise ValueError("out_gif must end in .gif")
+    if scale < 1:
+        raise ValueError("scale must be at least 1")
+    order, _ = _playback(aseprite.lua("sprite_info", path=str(src)), tag)
+    is_placeholder = placeholder.is_placeholder(src)
+    placeholder.guard_export([gif], is_placeholder)
+    aseprite.lua("export_gif", path=str(src), out_gif=str(gif), order=order, scale=scale)
+    if is_placeholder:
+        placeholder.mark(gif)
+    return {"gif": str(gif), "placeholder": is_placeholder}
 
 
 def _project_file(project: Path, relative: str) -> Path:
@@ -564,6 +751,9 @@ def export_tileset(
     Re-exporting rewrites the .tres, so define collision and terrains here rather than by
     editing the file in Godot.
     """
+    args.check_names(collision or {}, args.COLLISION, "collision")
+    args.check_items((collision or {}).get("shapes"), args.SHAPE, "collision.shapes")
+    args.check_items(terrains, args.TERRAIN, "terrains")
     return _export_tileset(
         Path(_in(path)), Path(_out(out_png)),
         _godot_project(godot_project) if godot_project else None,

@@ -10,6 +10,7 @@ with it and there is no separate manifest to keep in sync:
     .json              `"placeholder": true` in the sprite sheet's `meta` object
     .fnt               the marker as the bitmap font's face name
     .wav               the marker in the file's INFO comment
+    .gif               a comment extension holding the marker
 
 Two rules protect final art:
   * Final (unmarked) art is never modified or overwritten by the server.
@@ -86,6 +87,9 @@ def is_placeholder(path: Path) -> bool:
         if suffix == ".json":
             meta = json.loads(path.read_text(encoding="utf-8")).get("meta", {})
             return isinstance(meta, dict) and meta.get("placeholder") is True
+        if suffix == ".gif":
+            data = path.read_bytes()
+            return data[:3] == b"GIF" and MARKER.encode() in data
         if suffix == ".wav":
             return b"ICMT" in (data := path.read_bytes()) and MARKER.encode() in data
         if suffix == ".fnt":
@@ -115,6 +119,20 @@ def mark_png(path: Path) -> None:
     path.write_bytes(data[:ihdr_end] + chunk + data[ihdr_end:])
 
 
+def mark_gif(path: Path) -> None:
+    """Add a comment extension with the marker, before the first image of a GIF."""
+    data = path.read_bytes()
+    if data[:6] not in (b"GIF87a", b"GIF89a"):
+        raise ValueError("not a GIF file")
+    if MARKER.encode() in data:
+        return
+    flags = data[10]
+    start = 13 + (3 * 2 ** ((flags & 7) + 1) if flags & 0x80 else 0)  # after the color table
+    text = f"{MARKER}: {NOTICE}".encode("latin-1")[:255]
+    comment = b"!\xfe" + bytes([len(text)]) + text + b"\0"
+    path.write_bytes(b"GIF89a" + data[6:start] + comment + data[start:])
+
+
 def mark_json(path: Path) -> None:
     """Set `meta.placeholder = true` in an Aseprite sprite sheet JSON file."""
     sheet = json.loads(path.read_text(encoding="utf-8"))
@@ -128,6 +146,8 @@ def mark(path: Path) -> None:
     suffix = path.suffix.lower()
     if suffix == ".png":
         mark_png(path)
+    elif suffix == ".gif":
+        mark_gif(path)
     elif suffix == ".json":
         mark_json(path)
 
@@ -177,6 +197,9 @@ def _details(path: Path) -> tuple[str, dict]:
     if suffix == ".png":
         width, height = struct.unpack(">II", path.read_bytes()[16:24])
         return "image", {"width": width, "height": height}
+    if suffix == ".gif":
+        width, height = struct.unpack("<HH", path.read_bytes()[6:10])
+        return "animated GIF", {"width": width, "height": height}
     if suffix == ".json":
         return "sprite sheet data", {}
     if suffix == ".wav":
@@ -218,7 +241,7 @@ def scan(root: Path) -> list[Finding]:
 
 
 def _walk(root: Path) -> Iterator[Path]:
-    suffixes = SPRITE_SUFFIXES | GODOT_SUFFIXES | {".png", ".json", ".fnt", ".wav"}
+    suffixes = SPRITE_SUFFIXES | GODOT_SUFFIXES | {".png", ".gif", ".json", ".fnt", ".wav"}
     for entry in sorted(root.iterdir()):
         if entry.is_dir():
             if entry.name not in SKIP_DIRS:

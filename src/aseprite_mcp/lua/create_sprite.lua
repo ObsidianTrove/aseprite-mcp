@@ -21,5 +21,8 @@ C.run(function(p)
     end
   end
   C.save(s, p.path)
-  return C.info(s)
+  -- Report the file as saved: before reloading, a sprite created without a palette
+  -- lists 256 unused black entries.
+  s:close()
+  return C.info(C.open(p.path))
 end)

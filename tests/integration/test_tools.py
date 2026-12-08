@@ -67,10 +67,14 @@ async def test_lists_all_tools_with_safety_annotations(client: Client) -> None:
         "set_palette", "palette_swap", "import_image", "preview", "export_spritesheet",
         "export_godot_spriteframes", "export_tileset", "batch_export", "placeholder_report",
         "run_lua", "modify_sprite", "create_terrain_tiles", "export_stylebox", "export_bitmap_font",
-        "create_font_sheet", "create_sound",
+        "create_font_sheet", "create_sound", "read_pixels", "art_guide", "measure_frames",
+        "export_gif",
     }  # fmt: skip
     read_only = {name for name, t in tools.items() if t.annotations.read_only_hint}
-    assert read_only == {"sprite_info", "preview", "placeholder_report"}
+    assert read_only == {
+        "sprite_info", "preview", "read_pixels", "art_guide", "placeholder_report",
+        "measure_frames",
+    }  # fmt: skip
 
 
 # ----------------------------------------------------------------------------- authoring
@@ -182,7 +186,8 @@ async def test_preview_returns_scaled_png(client: Client, workspace: Path) -> No
     await make_slime(client, path)
     strip = await client.call("preview", path=str(path), scale=4)
     assert strip.mime_type == "image/png"
-    assert png_size(base64.b64decode(strip.data)) == (16 * 4 * 3, 16 * 4)
+    width, height = png_size(base64.b64decode(strip.data))
+    assert width > 16 * 4 * 3 and height > 16 * 4  # three frames, gaps and labels
     single = await client.call("preview", path=str(path), frame=2, scale=2)
     assert png_size(base64.b64decode(single.data)) == (32, 32)
 
