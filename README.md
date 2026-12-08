@@ -38,8 +38,12 @@ models, and others.
   synthesised sound effects and music loops, with no assets to source first
 - **Image import**: bring in concept art or generated images, downscale with nearest-neighbor
   sampling and quantize to a palette
-- **Visual feedback**: a `preview` tool returns rendered PNGs so multimodal models can check
-  their own work
+- **Visual feedback**: `preview` renders labelled frames with onion skinning, a coordinate
+  grid, silhouettes, tiled repeats and close-ups; `measure_frames` compares positions
+  across frames and `read_pixels` returns exact pixels as text, so models can find and
+  correct their own mistakes. `export_gif` lets you watch the result move
+- **Art guidance**: `art_guide` gives the agent concise advice on shading, color, animation,
+  tiles, UI, icon sets, cards and board games, with a staged workflow and review checks
 - **Godot 4 export**: `SpriteFrames` with timing and hitboxes preserved, extruded `TileSet`
   resources with collision shapes and autotile terrains, nine-slice `StyleBoxTexture`
   panels and bitmap fonts, ready to drop into a scene
@@ -141,8 +145,8 @@ Cursor, Cline, Continue, Claude Desktop and most other clients accept the same
 
 ### Tool approval
 
-Tools carry standard MCP annotations: `sprite_info`, `preview` and `placeholder_report` are
-read-only; every other tool writes files. Clients use these hints when deciding what to run without asking. The
+Tools carry standard MCP annotations: `sprite_info`, `preview`, `read_pixels`, `measure_frames`,
+`art_guide` and `placeholder_report` are read-only; every other tool writes files. Clients use these hints when deciding what to run without asking. The
 Codex example auto-approves the read-only tools; in Claude Code you can allow
 `mcp__aseprite__*` in your permission settings for unattended runs.
 
@@ -161,8 +165,12 @@ Codex example auto-approves the read-only tools; in Claude Code you can allow
 | `set_palette` | Set the palette from hex colors or a palette file; optionally convert to indexed color. |
 | `palette_swap` | Recolor exact colors across all layers and frames, in place or into a new file. |
 | `import_image` | Import a PNG/JPG/GIF, resize with nearest-neighbor sampling and reduce colors. |
-| `preview` | Render the sprite (all frames, or one) as a PNG image. |
+| `preview` | Render frames or a tagged animation as a PNG, with optional onion skin, silhouette, coordinate grid, 3×3 tiling, crop and background color. |
+| `read_pixels` | Read a frame, layer or region as a text grid in the same format `draw` accepts. |
+| `measure_frames` | Each frame's bounding box and its painted spans on the ground row (or any row), to check foot placement and consistency. |
+| `art_guide` | Practical advice on shading, color, animation, tiles, UI and game pieces, loaded by topic. |
 | `export_spritesheet` | Export a sprite sheet PNG with optional Aseprite JSON metadata. |
+| `export_gif` | Export an animation as a GIF to watch it play. |
 | `export_godot_spriteframes` | Export PNG + `SpriteFrames` `.tres` into a Godot project. |
 | `create_font_sheet` | Create a placeholder font sheet with all printable ASCII characters. |
 | `create_sound` | Synthesise a placeholder sound effect or music loop as WAV, from a preset or a list of tones. |
@@ -174,7 +182,8 @@ Codex example auto-approves the read-only tools; in Claude Code you can allow
 | `run_lua` | Run arbitrary Aseprite Lua. Disabled by default. |
 
 Conventions: paths are absolute; frames are 1-based, matching the Aseprite UI; colors are
-`#rrggbb` or `#rrggbbaa`.
+`#rrggbb` or `#rrggbbaa`. Unknown arguments and operation keys are rejected with the list
+of accepted ones, so a model's mistake is never silently ignored.
 
 The `rows` drawing op describes pixel art as text, one character per pixel:
 
@@ -193,6 +202,10 @@ The `rows` drawing op describes pixel art as text, one character per pixel:
 > Create a 16×16 placeholder knight using the Sweetie 16 palette in
 > `C:\Games\Quest\art\placeholder\characters\knight.aseprite`. Add a four-frame walk cycle
 > tagged `walk`, preview it, and fix anything that looks off.
+
+> Make a set of twelve 16×16 resource icons for an incremental game under
+> `C:\Games\Mine\art\placeholder\icons`, then a card frame and card back for a deck
+> builder, all on one palette.
 
 > Make red and blue variants of `C:\Games\Quest\art\placeholder\enemies\slime.aseprite`
 > with `palette_swap`, then export all three to my Godot project at `C:\Games\Quest` as
@@ -330,6 +343,8 @@ src/aseprite_mcp/
   server.py       MCP tool definitions
   aseprite.py     Aseprite CLI and Lua bridge
   godot.py        Godot .tres and .fnt generation
+  render.py       preview images and pixel read-back
+  guides/         the text served by art_guide
   terrain.py      autotile layouts
   font.py         built-in placeholder pixel font
   audio.py        placeholder sound synthesis
